@@ -21,7 +21,9 @@ Build alone also produces a `.nupkg` (`GeneratePackageOnBuild=true`). `dotnet pa
 
 ## CI and versioning
 
-`azure-pipelines.yml` builds on `master`, on `release/*`, and on pull requests, inside the `dotnet/sdk:10.0` container on the self-hosted `Builders` pool: full-depth checkout (GitVersion needs history and tags), `dotnet gitversion /output buildserver`, build, pack, then publish the artifact. Pull requests build but publish nothing; `master` and `release/*` publish.
+Two pipelines build the same thing. `.github/workflows/build.yml` (GitHub Actions) is the one that releases; `azure-pipelines.yml` is the original Azure DevOps build, kept because Azure DevOps cannot do NuGet Trusted Publishing and so can no longer be the release path. Both build on `master`, on `release/*` and on pull requests, with a full-depth checkout because GitVersion needs history and tags. Pull requests build but publish nothing.
+
+GitHub Actions additionally builds on a pushed stable tag (`X.Y.Z`) and is the only pipeline that pushes to NuGet.org. It does so with **Trusted Publishing** (`NuGet/login` exchanges the job's OIDC token for a one-hour API key), so no NuGet API key is stored in GitHub. The `publish` job runs in the `nuget` environment and needs the repository variable `NUGET_USER` (the nuget.org profile name owning the trusted publishing policy; it is public, which is why it is a variable and can gate the job, since secrets are not readable in a job-level `if`). The one-time setup is listed at the top of the workflow file. Until the policy and variable exist, the publish job simply skips.
 
 **Versioning is automatic (GitVersion, TrunkBased workflow, config in `GitVersion.yml`).** Do not edit `<Version>` in the csproj; it holds a `0.0.0-local` placeholder that applies only when CI does not pass one in.
 
@@ -32,9 +34,15 @@ Build alone also produces a `.nupkg` (`GeneratePackageOnBuild=true`). `dotnet pa
 
 Tags are the baseline and **must be pushed**, or CI computes from the wrong starting point.
 
+### Shipping a stable release
+
+Merge to `master`, tag the merge commit with the version GitVersion reports for it (`dotnet gitversion`), and push the tag. The tag push runs the GitHub workflow, which builds that exact version from the tag name (not from GitVersion, since a tag checkout is detached) and publishes it. Add required reviewers to the `nuget` environment if a human approval should sit in front of every push.
+
+Pushing is irreversible. NuGet.org versions cannot be deleted, only unlisted. `--skip-duplicate` keeps a re-run from failing on a version already published.
+
 ### Shipping a release candidate
 
-Master always produces stable version numbers, so an rc comes from a release branch. Branch `release/<version>` off master and push it; the pipeline builds release branches and publishes their artifact.
+Master always produces stable version numbers, so an rc comes from a release branch. Branch `release/<version>` off master and push it; both pipelines build release branches and keep their artifact.
 
 | Step | Version produced |
 |---|---|
@@ -42,17 +50,15 @@ Master always produces stable version numbers, so an rc comes from a release bra
 | each further commit on it | `1.0.0-rc.1`, `1.0.0-rc.2`, ... |
 | merged back to master | `1.0.0` stable |
 
-The version comes from the branch name, not from counting commits, so fixes during testing raise the rc number and leave the target version alone. Merging back drops the rc label on its own; tag that commit anyway so it becomes the next baseline.
+The version comes from the branch name, not from counting commits, so fixes during testing raise the rc number and leave the target version alone. Merging back drops the rc label on its own; tag that commit so it becomes the next baseline and so the stable package gets published.
 
 The first candidate is `rc.0` rather than `rc.1`. That is cosmetic and sorts correctly.
 
-Release candidates can publish themselves. `azure-pipelines.yml` has a `Push package to NuGet` step that runs only on `release/*`, never on `master` or pull requests, so a stable release stays a deliberate act. It is **off until two things are done**: add a secret pipeline variable `NuGetApiKey`, then set the `publishReleaseCandidates` variable to `'true'`. The gate is a plain variable rather than the secret itself because Azure DevOps does not expose secrets to step conditions, so the step could not otherwise skip itself when the key is missing.
+Release candidates can publish themselves from GitHub Actions. The `publish` job runs on `release/*` only when the repository variable `PUBLISH_RELEASE_CANDIDATES` is `true` (plus `NUGET_USER` as above), never on `master` or pull requests. With it enabled every commit on a release branch permanently consumes a public version number.
 
-Pushing is irreversible. NuGet.org versions cannot be deleted, only unlisted, so with this enabled every commit on a release branch permanently consumes a public version number. `--skip-duplicate` keeps a re-run from failing on a version already published.
+The Azure pipeline still has its own `Push package to NuGet` step for release branches, gated on `publishReleaseCandidates` and an API-key secret `NuGetApiKey`. It is off and should stay off now that GitHub publishes; both pipelines pushing the same rc would be harmless (`--skip-duplicate`) but pointless.
 
-Stable versions are still pushed by hand after merging the release branch and tagging.
-
-Do not try to produce an rc by tagging master. A tag like `1.0.0-rc.1` there is silently emitted as plain `1.0.0`, because master strips prerelease labels.
+Do not try to produce an rc by tagging master. A tag like `1.0.0-rc.1` there is silently emitted as plain `1.0.0` by the branch builds, and the tag trigger only matches plain `X.Y.Z` tags anyway.
 
 ## Dependency updates
 
@@ -62,7 +68,7 @@ Major Microsoft package versions are ignored on purpose: they track the .NET maj
 
 Merging the grouped PR is all that is needed; GitVersion turns it into the next patch version and CI packs it. Dependabot branch names and grouped merges were verified to produce exactly one patch bump.
 
-`.github/workflows/dependabot-auto-merge.yml` can close the last manual step, but it is **inert until the repository variable `DEPENDABOT_AUTOMERGE` is set to `true`**. Before enabling it, branch protection on `master` must require the Azure Pipelines status check, and "Allow auto-merge" must be on for the repository. Without the required check, `gh pr merge --auto` merges immediately and unbuilt code reaches `master`, which then publishes.
+`.github/workflows/dependabot-auto-merge.yml` can close the last manual step, but it is **inert until the repository variable `DEPENDABOT_AUTOMERGE` is set to `true`**. Before enabling it, branch protection on `master` must require the GitHub workflow's `Build and pack` status check, and "Allow auto-merge" must be on for the repository. Without the required check, `gh pr merge --auto` merges immediately and unbuilt code reaches `master`, which then publishes.
 
 ## Architecture
 

@@ -1,0 +1,149 @@
+# Builds the package on GitHub Actions and publishes it to NuGet.org with Trusted
+# Publishing (OIDC), so no long-lived API key is stored anywhere. Azure DevOps cannot
+# do Trusted Publishing, which is why releasing moved here.
+#
+# What runs when:
+#   pull request -> build and pack only, to prove the change compiles.
+#   master       -> build, pack, keep the .nupkg as a workflow artifact. Never publishes.
+#   release/*    -> as master, plus publish the rc to NuGet.org when the repository
+#                   variable PUBLISH_RELEASE_CANDIDATES is "true".
+#   tag X.Y.Z    -> build that exact version and publish the stable package.
+#
+# Versioning is GitVersion (see GitVersion.yml) for branches. A tag build uses the tag
+# name directly: in this repo a tag *is* the version, and a detached tag checkout is a
+# case GitVersion does not need to reason about.
+#
+# One-time setup, all on the nuget.org side plus two repository variables:
+#   1. nuget.org -> your profile -> Trusted Publishing -> add a policy:
+#        Repository Owner: Eilikooy   Repository: hCaptcha   Workflow File: build.yml
+#        Environment: nuget
+#      Owner should be the account/organization that owns the package on nuget.org.
+#   2. GitHub -> Settings -> Secrets and variables -> Actions -> Variables:
+#        NUGET_USER                  the nuget.org profile name (not the email) that
+#                                    owns the policy. Required for any publish.
+#        PUBLISH_RELEASE_CANDIDATES  "true" to let release/* branches publish rc builds.
+#   3. Optional: GitHub -> Settings -> Environments -> "nuget" -> required reviewers.
+#      Every publish runs in that environment, so this adds a manual approval in front
+#      of each push to NuGet.org. Create the environment even without reviewers; the
+#      trusted publishing policy above is restricted to it.
+#
+# Pushing is irreversible: NuGet.org versions cannot be deleted, only unlisted.
+# --skip-duplicate keeps a re-run from failing on a version already published.
+name: Build
+
+on:
+  push:
+    branches:
+    - master
+    - release/**
+    tags:
+    - '[0-9]+.[0-9]+.[0-9]+'
+  pull_request:
+    branches:
+    - master
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  SOLUTION: Eiliko.Blazor.hCaptcha.sln
+
+jobs:
+  build:
+    name: Build and pack
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        # GitVersion needs the full history and the tags, not the default shallow fetch.
+        fetch-depth: 0
+
+    - uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: 10.0.x
+
+    - name: Compute version
+      id: version
+      run: |
+        set -euo pipefail
+        if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+          version="$GITHUB_REF_NAME"
+          informational="$version+$GITHUB_SHA"
+        else
+          dotnet tool restore
+          json="$(dotnet gitversion /output json)"
+          version="$(jq -r .SemVer <<< "$json")"
+          informational="$(jq -r .InformationalVersion <<< "$json")"
+        fi
+        echo "Version: $version ($informational)"
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+        echo "informational=$informational" >> "$GITHUB_OUTPUT"
+
+    # Pack must not build: a clean "dotnet pack" on this Razor class library fails with a
+    # missing staticwebassets.build.json manifest, so build first and pack the output.
+    - name: Build
+      run: >-
+        dotnet build "$SOLUTION"
+        --configuration Release
+        -p:Version=${{ steps.version.outputs.version }}
+        -p:InformationalVersion=${{ steps.version.outputs.informational }}
+
+    - name: Pack
+      run: >-
+        dotnet pack "$SOLUTION"
+        --configuration Release
+        --no-build
+        --output artifacts
+        -p:Version=${{ steps.version.outputs.version }}
+        -p:InformationalVersion=${{ steps.version.outputs.informational }}
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: nupkg
+        path: artifacts/*.nupkg
+        if-no-files-found: error
+
+  publish:
+    name: Publish to NuGet.org
+    needs: build
+    # Release branches publish rc builds once explicitly enabled; a tag publishes the
+    # stable version. master and pull requests never reach this job.
+    if: >-
+      vars.NUGET_USER != ''
+      && (
+        startsWith(github.ref, 'refs/tags/')
+        || (startsWith(github.ref, 'refs/heads/release/') && vars.PUBLISH_RELEASE_CANDIDATES == 'true')
+      )
+    runs-on: ubuntu-latest
+    environment: nuget
+    permissions:
+      contents: read
+      id-token: write   # lets the job request the OIDC token NuGet.org exchanges for a key
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        name: nupkg
+        path: artifacts
+
+    - uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: 10.0.x
+
+    # The temporary key lives one hour, so request it right before pushing.
+    - name: NuGet login (OIDC)
+      id: login
+      uses: NuGet/login@v1
+      with:
+        user: ${{ vars.NUGET_USER }}
+
+    - name: Push ${{ needs.build.outputs.version }}
+      run: >-
+        dotnet nuget push "artifacts/*.nupkg"
+        --source https://api.nuget.org/v3/index.json
+        --api-key "$NUGET_API_KEY"
+        --skip-duplicate
+      env:
+        NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}

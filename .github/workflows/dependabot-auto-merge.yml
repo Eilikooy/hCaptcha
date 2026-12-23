@@ -1,11 +1,11 @@
 # Turns a green Dependabot pull request into a released package with no human step:
-# GitHub enables auto-merge -> the Azure DevOps check passes -> the PR merges ->
+# GitHub enables auto-merge -> the "Build and pack" check passes -> the PR merges ->
 # the master build runs GitVersion and packs the next patch version.
 #
 # DISABLED BY DEFAULT. It does nothing until the repository variable
 # DEPENDABOT_AUTOMERGE is set to "true" (Settings -> Secrets and variables ->
 # Actions -> Variables). Read the prerequisites in CLAUDE.md before enabling it:
-# without branch protection requiring the Azure Pipelines status check, "--auto"
+# without branch protection requiring the "Build and pack" status check, "--auto"
 # merges immediately and unbuilt code reaches master.
 name: Dependabot auto-merge
 
